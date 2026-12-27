@@ -63,6 +63,36 @@ class TestWeChatMonitor(unittest.TestCase):
         self.assertEqual(len(h1), 20)
         self.assertEqual(h1, wm.sha20("item_123"))
 
+    def test_transient_network_timeout_does_not_trigger_auth_alert(self):
+        from unittest import mock
+
+        fake_state = {
+            "initialized": True,
+            "baseline_synced": True,
+            "seen_hashes": [],
+            "last_status": "monitoring_active",
+            "consecutive_auth_failures": 1,
+            "auth_alert_sent_date": None,
+        }
+        fake_diag = {
+            "cookie_configured": True,
+            "auth_valid": False,
+            "auth_rejected": False,
+            "feeds_checked": 2,
+            "errors": ["sync_network_timeout"],
+        }
+        saved_states = []
+        with (
+            mock.patch.object(wm, "load_state", return_value=dict(fake_state)),
+            mock.patch.object(wm, "save_state", side_effect=lambda s: saved_states.append(dict(s))),
+            mock.patch.object(wm, "fetch_weread_direct_articles", return_value=([], fake_diag)),
+            mock.patch.object(wm, "send_bark_notification") as mock_bark,
+        ):
+            wm.run_check_cycle({"bark_key": "TestKey", "weread_cookie": "wr_skey=x"})
+            mock_bark.assert_not_called()
+            self.assertEqual(saved_states[-1]["last_status"], "network_transient_retry")
+            self.assertEqual(saved_states[-1]["consecutive_auth_failures"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

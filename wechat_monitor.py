@@ -539,46 +539,48 @@ def renew_weread_cookie_if_needed(cookie_str: str, force: bool = False) -> str:
         return _ACTIVE_COOKIE_STR or cookie_str
 
     base_cookie = _ACTIVE_COOKIE_STR or cookie_str
-    try:
-        sess = requests.Session()
-        sess.headers.update(
-            {
-                "User-Agent": UA,
-                "Accept": "application/json, text/plain, */*",
-                "Origin": WEREAD_BASE,
-                "Referer": f"{WEREAD_BASE}/",
-            }
-        )
-        cookies_dict: Dict[str, str] = {}
-        for part in base_cookie.split(";"):
-            if "=" in part:
-                k, v = part.strip().split("=", 1)
-                cookies_dict[k.strip()] = v.strip()
-                sess.cookies.set(k.strip(), v.strip(), domain="weread.qq.com")
+    cookies_dict: Dict[str, str] = {}
+    for part in base_cookie.split(";"):
+        if "=" in part:
+            k, v = part.strip().split("=", 1)
+            cookies_dict[k.strip()] = v.strip()
 
-        # 根据 cookie 中的 wr_ql 自动匹配 ql 参数（wr_ql=0 时必须传 ql=False，否则报 -2013）
-        ql_flag = cookies_dict.get("wr_ql") == "1"
-        r = sess.post(
-            f"{WEREAD_BASE}/web/login/renewal",
-            json={"rq": "%2Fweb%2Fmp%2Fcover", "ql": ql_flag},
-            timeout=12,
-        )
-        _last_cookie_renew_ts = now
-        if r.status_code == 200:
-            rj = r.json()
-            if not rj.get("errCode") and not rj.get("errcode"):
-                for c in sess.cookies:
-                    cookies_dict[c.name] = c.value
-                if rj.get("accessToken"):
-                    cookies_dict["wr_skey"] = str(rj["accessToken"])
-                new_cookie_str = "; ".join(f"{k}={v}" for k, v in cookies_dict.items() if v)
-                if new_cookie_str:
-                    _ACTIVE_COOKIE_STR = new_cookie_str
-                    if os.environ.get("GITHUB_ACTIONS") != "true" and new_cookie_str != cookie_str:
-                        save_config({"weread_cookie": new_cookie_str})
-                    return new_cookie_str
-    except Exception:
-        pass
+    # 根据 cookie 中的 wr_ql 自动匹配 ql 参数（wr_ql=0 时必须传 ql=False，否则报 -2013）
+    ql_flag = cookies_dict.get("wr_ql") == "1"
+    req_headers = {
+        "Cookie": base_cookie,
+        "User-Agent": UA,
+        "Accept": "application/json, text/plain, */*",
+        "Origin": WEREAD_BASE,
+        "Referer": f"{WEREAD_BASE}/",
+    }
+    for attempt in range(2):
+        try:
+            r = requests.post(
+                f"{WEREAD_BASE}/web/login/renewal",
+                headers=req_headers,
+                json={"rq": "%2Fweb%2Fmp%2Fcover", "ql": ql_flag},
+                timeout=15,
+            )
+            if r.status_code == 200:
+                rj = r.json()
+                if not rj.get("errCode") and not rj.get("errcode"):
+                    for ck, cv in r.cookies.get_dict().items():
+                        if cv:
+                            cookies_dict[ck] = cv
+                    if rj.get("accessToken"):
+                        cookies_dict["wr_skey"] = str(rj["accessToken"])
+                    new_cookie_str = "; ".join(f"{k}={v}" for k, v in cookies_dict.items() if v)
+                    if new_cookie_str and cookies_dict.get("wr_skey"):
+                        _last_cookie_renew_ts = now
+                        _ACTIVE_COOKIE_STR = new_cookie_str
+                        if os.environ.get("GITHUB_ACTIONS") != "true" and new_cookie_str != cookie_str:
+                            save_config({"weread_cookie": new_cookie_str})
+                        return new_cookie_str
+            break
+        except Exception:
+            if attempt == 0:
+                time.sleep(2)
     return base_cookie
 
 
@@ -595,6 +597,7 @@ def fetch_weread_direct_articles(
         "mode": "weread_direct_light",
         "cookie_configured": bool(raw_cookie),
         "auth_valid": False,
+        "auth_rejected": False,
         "feeds_checked": 0,
         "errors": [],
     }
@@ -614,32 +617,49 @@ def fetch_weread_direct_articles(
         "Referer": f"{WEREAD_BASE}/",
     }
 
-    # 通过真实鉴权接口 /web/shelf/sync 校验 wr_skey 是否真正有效
+    # 通过真实鉴权接口 /web/shelf/sync 校验 wr_skey 是否真正有效（区分网络抖动与真实鉴权失效）
     try:
         r_sync = requests.get(
             f"{WEREAD_BASE}/web/shelf/sync",
             params={"userVid": "", "synckey": "0"},
             headers=headers,
-            timeout=12,
+            timeout=15,
         )
+        if r_sync.status_code == 401:
+            cookie_str = renew_weread_cookie_if_needed(cookie_str, force=True)
+            headers["Cookie"] = cookie_str
+            r_sync = requests.get(
+                f"{WEREAD_BASE}/web/shelf/sync",
+                params={"userVid": "", "synckey": "0"},
+                headers=headers,
+                timeout=15,
+            )
         if r_sync.status_code == 200:
             sj = r_sync.json()
-            if sj.get("errCode") in (-2012, -2010):
+            if sj.get("errCode") in (-2012, -2010, -2013):
                 cookie_str = renew_weread_cookie_if_needed(cookie_str, force=True)
                 headers["Cookie"] = cookie_str
                 r_sync = requests.get(
                     f"{WEREAD_BASE}/web/shelf/sync",
                     params={"userVid": "", "synckey": "0"},
                     headers=headers,
-                    timeout=12,
+                    timeout=15,
                 )
                 sj = r_sync.json() if r_sync.status_code == 200 else {}
             if not sj.get("errCode") and not sj.get("errcode"):
                 diag["auth_valid"] = True
-            else:
+            elif sj.get("errCode") in (-2012, -2010, -2013):
+                diag["auth_rejected"] = True
                 diag["errors"].append(f"auth_{sj.get('errCode')}")
+            else:
+                diag["errors"].append(f"sync_code_{sj.get('errCode')}")
+        elif r_sync.status_code == 401:
+            diag["auth_rejected"] = True
+            diag["errors"].append("sync_http_401")
+        else:
+            diag["errors"].append(f"sync_http_{r_sync.status_code}")
     except Exception:
-        diag["errors"].append("sync_check_err")
+        diag["errors"].append("sync_network_timeout")
 
     now = time.time()
     should_check_backups = check_backups or (now - _last_backup_check_ts >= 900)
@@ -830,23 +850,26 @@ def run_check_cycle(
         state["auth_alert_sent_date"] = None
     elif not diag.get("cookie_configured"):
         state["last_status"] = "waiting_qr_scan"
-    else:
+    elif diag.get("auth_rejected"):
         fails = prev_fails + 1
         state["consecutive_auth_failures"] = fails
         state["last_status"] = f"auth_failed_{fails}"
-        if fails >= 2 and state.get("auth_alert_sent_date") != today_bj:
+        if fails >= 3 and state.get("auth_alert_sent_date") != today_bj:
             alert_res = send_bark_notification(
                 {
                     "account": "监控系统告警",
                     "title": "⚠️ 微信读书登录已过期，请重新扫码",
                     "published_at": now_str,
                     "url": "https://github.com/tabi-shiori/feed-watcher/actions",
-                    "summary": "微信读书长效凭证已过期（HTTP 401），请重新扫一次微信读书二维码恢复监控。",
+                    "summary": "微信读书长效刷新凭证已失效且自动续期被拒，请重新扫一次二维码恢复监控。",
                 },
                 cfg,
             )
             if alert_res.get("ok"):
                 state["auth_alert_sent_date"] = today_bj
+    else:
+        # 跨境网络瞬时超时或网关 5xx 抖动，不计入鉴权失效次数，避免误报“请重新扫码”
+        state["last_status"] = "network_transient_retry"
 
     meaningful_change = (
         bool(new_articles)
