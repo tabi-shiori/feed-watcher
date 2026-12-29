@@ -901,36 +901,16 @@ def get_sample_latest_article() -> Dict[str, Any]:
 
 
 def git_sync_state_if_needed() -> None:
-    """在 GitHub Actions 运行期间，无冲突合并远端哈希与鉴权状态，仅在有实际变化时 push 回 main。"""
+    """在长驻 GitHub Actions 容器运行期间，一旦发现新文章更新了 state.json，无冲突合并远端哈希并实时 push 回 main。"""
     if os.environ.get("GITHUB_ACTIONS") != "true":
         return
     try:
         import subprocess
         local_state = load_state()
         local_hashes = set(local_state.get("seen_hashes") or [])
-        subprocess.run(["git", "fetch", "origin", "main", "--quiet"], cwd=BASE_DIR, check=False)
-        remote_state: Dict[str, Any] = {}
-        show_res = subprocess.run(
-            ["git", "show", "origin/main:state.json"],
-            cwd=BASE_DIR,
-            capture_output=True,
-            text=True,
-        )
-        if show_res.returncode == 0 and show_res.stdout.strip():
-            try:
-                loaded = json.loads(show_res.stdout)
-                if isinstance(loaded, dict):
-                    remote_state = loaded
-            except Exception:
-                remote_state = {}
-        remote_hashes = set(remote_state.get("seen_hashes") or [])
+        remote_hashes = sync_remote_seen_hashes()
         merged_hashes = sorted(local_hashes | remote_hashes)
-        auth_changed = (
-            int(local_state.get("consecutive_auth_failures") or 0)
-            != int(remote_state.get("consecutive_auth_failures") or 0)
-            or local_state.get("auth_alert_sent_date") != remote_state.get("auth_alert_sent_date")
-        )
-        if merged_hashes == sorted(remote_hashes) and not auth_changed:
+        if merged_hashes == sorted(remote_hashes):
             local_state["seen_hashes"] = merged_hashes
             save_state(local_state)
             return
@@ -941,6 +921,7 @@ def git_sync_state_if_needed() -> None:
             cwd=BASE_DIR,
             check=False,
         )
+        subprocess.run(["git", "fetch", "origin", "main", "--quiet"], cwd=BASE_DIR, check=False)
         subprocess.run(["git", "checkout", "-B", "main", "origin/main", "--quiet"], cwd=BASE_DIR, check=False)
         local_state["seen_hashes"] = merged_hashes
         save_state(local_state)
@@ -1013,7 +994,6 @@ def main() -> None:
 
     if args.once:
         res = run_check_cycle(cfg, force_refresh=True)
-        git_sync_state_if_needed()
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return
 
