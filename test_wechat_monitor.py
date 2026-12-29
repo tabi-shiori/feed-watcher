@@ -93,6 +93,20 @@ class TestWeChatMonitor(unittest.TestCase):
             self.assertEqual(saved_states[-1]["last_status"], "network_transient_retry")
             self.assertEqual(saved_states[-1]["consecutive_auth_failures"], 1)
 
+    def test_once_mode_calls_git_sync(self):
+        import sys
+        from unittest import mock
+
+        with (
+            mock.patch.object(sys, "argv", ["wechat_monitor.py", "--once"]),
+            mock.patch.object(wm, "load_config", return_value={"bark_key": "k"}),
+            mock.patch.object(wm, "run_check_cycle", return_value={"new_articles_count": 0}) as mock_cycle,
+            mock.patch.object(wm, "git_sync_state_if_needed") as mock_sync,
+        ):
+            wm.main()
+            mock_cycle.assert_called_once()
+            mock_sync.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

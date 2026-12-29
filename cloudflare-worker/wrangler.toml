@@ -1,0 +1,15 @@
+name = "feed-watcher-edge"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+[triggers]
+crons = ["*/3 * * * *"]
+
+[[kv_namespaces]]
+binding = "FEED_STATE"
+id = "REPLACE_WITH_KV_NAMESPACE_ID"
+
+# Configure encrypted secrets via Wrangler (never commit values):
+#   wrangler secret put BARK_KEY
+#   wrangler secret put WEREAD_COOKIE
+#   wrangler secret put MONITOR_TARGETS_JSON
